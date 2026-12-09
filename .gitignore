@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+._*
+.DS_Store
+
+# Training outputs, checkpoints, logs, and datasets
+outputs/
+checkpoints/
+exp/
+logs/
+wandb/
+tensorboard/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.parquet
+*.npz
+*.wav
+*.mp4

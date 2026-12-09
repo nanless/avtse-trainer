@@ -1,0 +1,60 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "avtse-trainer"
+version = "1.0.0"
+description = "Long-Form Silence-Suppressing Audio-Visual Target Speaker Extraction (AV-TSE) Training & Inference Framework with Zero-Fairseq Native AV-HuBERT + 112x112 Full-Face Dual-Stream Fusion, Anchored Speaker Memory TF-GridNet, and Overlap-Add Hysteresis Inference"
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+authors = [
+  {name = "nanless", email = "francis7999@outlook.com"}
+]
+keywords = [
+  "audio-visual-target-speaker-extraction",
+  "speech-separation",
+  "av-hubert",
+  "full-face-lip-fusion",
+  "tf-gridnet",
+  "silence-suppression",
+  "cross-modal-distillation"
+]
+dependencies = [
+  "numpy>=1.24",
+  "scipy>=1.11",
+  "torch>=2.1",
+  "torchaudio>=2.1",
+  "soundfile>=0.12",
+  "pyarrow>=14.0",
+  "PyYAML>=6.0",
+  "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.6",
+]
+
+[project.scripts]
+avtse-train = "avtse_trainer.cli:main_train"
+avtse-eval = "avtse_trainer.cli:main_eval"
+avtse-infer = "avtse_trainer.cli:main_infer"
+avtse-trainer-verify = "avtse_trainer.cli:main_verify"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 108
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]
+ignore = ["E501"]

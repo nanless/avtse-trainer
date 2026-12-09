@@ -1,0 +1,76 @@
+# ==============================================================================
+# Default Configuration for avtse-trainer
+# Long-Form Silence-Suppressing AV-TSE Model Training & Inference Framework
+# ==============================================================================
+
+experiment:
+  name: "av_tfgridnet_v2_dual_face_lip"
+  seed: 2026
+  output_dir: "./exp/av_tfgridnet_v2_dual_face_lip"
+
+data:
+  curated_dirs: []                # Directories containing *.curated.parquet + assets/ from avtse-data-engine
+  admit_tiers: ["TIER_GOLD", "TIER_SILVER"]
+  train_episode_min_s: 15.0
+  train_episode_max_s: 24.0
+  val_episode_s: 16.0
+  train_epoch_length: 4000
+  val_epoch_length: 200
+  batch_size: 2
+  num_workers: 4
+
+visual:
+  # Supported modes:
+  #   1. "dual_avhubert_face"        : 88x88 AV-HuBERT Lip + 112x112 Lightweight Full-Face + Occlusion Gate (Default SOTA)
+  #   2. "distilled_fullface_student": Fast single-stream 112x112 Full-Face Student (distilled from AV-HuBERT Teacher in training)
+  #   3. "lip_only_avhubert"         : Legacy single-stream 88x88 AV-HuBERT Lip only
+  mode: "dual_avhubert_face"
+  avhubert_ckpt_path: ""          # Path to official Meta AV-HuBERT .pt (e.g. large_vox_iter5.pt or base_vox_iter5.pt)
+  avhubert_output_layer: 18       # 1-based layer index (layers 16-24 on Large / 9-12 on Base carry peak phonetic-viseme alignment)
+  freeze_avhubert: true           # Freeze AV-HuBERT weights initially
+  unfreeze_top_k_layers: 0        # Optionally unfreeze top-K Transformer layers in stage-2 fine-tuning
+  use_lora: true                  # Inject lightweight LoRA (rank=8) into AV-HuBERT q_proj/v_proj when ckpt is loaded
+  lora_rank: 8
+  lora_alpha: 16.0
+  face_dim: 256
+  fused_dim: 384
+  distill_weight: 0.25            # Weight of Cosine+MSE AV-HuBERT Teacher -> Full-Face Student distillation loss
+
+separator:
+  n_fft: 512                      # 32ms window @ 16kHz (F = 257 bins)
+  hop_length: 160                 # Exact 10.0ms hop -> 4 STFT frames == 1 video frame (40.0ms @ 25fps)
+  win_length: 400                 # 25ms Hann window
+  emb_dim: 64                     # TF-GridNet per-T-F-bin embedding dimension
+  num_blocks: 4                   # Number of full-band/sub-band + cross-modal GridNet blocks
+  lstm_hidden: 128
+  attn_heads: 4
+  dropout: 0.10
+  memory_ema_momentum: 0.96       # Target speaker memory update momentum on high-confidence active frames
+  memory_open_pvad: 0.65          # Update speaker memory ONLY when pVAD > 0.65
+  memory_freeze_pvad: 0.35        # Strictly freeze speaker memory when pVAD < 0.35 (prevents interferer pollution!)
+
+loss:
+  stft_weight: 0.50
+  stft_compress_exp: 0.30
+  silent_weight: 0.05
+  silent_soft_floor: 0.00031622776  # -35 dB soft floor relative to mixture energy
+  pvad_bce_weight: 0.25
+
+optim:
+  epochs: 60
+  lr_separator: 1.0e-3
+  lr_visual_face: 1.0e-3
+  lr_avhubert_ft: 1.0e-4          # Differential lower LR for LoRA / unfrozen top AV-HuBERT layers
+  weight_decay: 1.0e-2
+  warmup_steps: 1000
+  grad_clip_norm: 5.0
+  amp_dtype: "bfloat16"           # Native A800 TensorCore bfloat16 mixed precision
+  ema_decay: 0.999
+  grad_accum_steps: 1
+
+inference:
+  window_sec: 16.0                # Long-video sliding window duration (NEVER locally RMS-normalized!)
+  hop_sec: 8.0                    # 50% overlap-add with Half-Hann crossfade
+  hysteresis_open_thresh: 0.45    # Schmitt trigger open threshold
+  hysteresis_close_thresh: 0.25   # Schmitt trigger close threshold
+  min_hold_frames_25hz: 4         # 160ms minimum active hold preventing intra-word plosive chopping
