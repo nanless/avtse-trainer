@@ -353,18 +353,25 @@ def evaluate_model_full_benchmark(
     model.eval()
     dns_scorer = None
     spk_embedder = None
-    try:
-        from avtse_curator.audio.onnx_models import DNSMOSScorer, SpeakerEmbedder
+    dev_idx = int(device.index or 0) if device.type == "cuda" else 0
+    if dnsmos_primary_onnx:
+        p_dns = Path(dnsmos_primary_onnx)
+        if not p_dns.is_file():
+            raise FileNotFoundError(f"DNSMOS primary ONNX not found: {p_dns}")
+        if dnsmos_p808_onnx and not Path(dnsmos_p808_onnx).is_file():
+            raise FileNotFoundError(f"DNSMOS P.808 ONNX not found: {dnsmos_p808_onnx}")
+        from avtse_curator.audio.onnx_models import DNSMOSP835Scorer
 
-        if dnsmos_primary_onnx and Path(dnsmos_primary_onnx).is_file():
-            dns_scorer = DNSMOSScorer(
-                dnsmos_primary_onnx, p808_onnx_path=dnsmos_p808_onnx, device_id=device.index or 0
-            )
-        if redimnet_onnx and Path(redimnet_onnx).is_file():
-            spk_embedder = SpeakerEmbedder(redimnet_onnx, device_id=device.index or 0)
-    except Exception:
-        dns_scorer = None
-        spk_embedder = None
+        dns_scorer = DNSMOSP835Scorer(
+            p_dns, p808_onnx_path=dnsmos_p808_onnx, device_id=dev_idx
+        )
+    if redimnet_onnx:
+        p_sv = Path(redimnet_onnx)
+        if not p_sv.exists():
+            raise FileNotFoundError(f"ReDimNet2-Plus ONNX not found: {p_sv}")
+        from avtse_curator.audio.onnx_models import ReDimNet2PlusSV
+
+        spk_embedder = ReDimNet2PlusSV(p_sv, device_id=dev_idx)
 
     agg: dict[str, list[float]] = {}
     for b_idx, batch in enumerate(val_loader):
@@ -399,15 +406,18 @@ def evaluate_model_full_benchmark(
             if np.sum(act_mask) >= 16000:
                 est_act = clamped_w[act_mask]
                 tar_act = tar_w[act_mask]
-                if dns_scorer is not None and float(np.mean(est_act ** 2)) > 1e-8:
-                    dns = dns_scorer.score_16k(est_act)
-                    ep["dnsmos_sig"] = float(dns.sig)
-                    ep["dnsmos_bak"] = float(dns.bak)
-                    ep["dnsmos_ovrl"] = float(dns.ovrl)
-                if spk_embedder is not None and float(np.mean(est_act ** 2)) > 1e-8:
-                    emb_e = spk_embedder.embed_16k(est_act)
-                    emb_t = spk_embedder.embed_16k(tar_act)
+                if dns_scorer is not None:
+                    dns = dns_scorer.score_clip(est_act)
+                    mdns = dns_scorer.score_clip(mix_w[act_mask])
+                    ep["dnsmos_sig"], ep["dnsmos_bak"], ep["dnsmos_ovrl"] = float(dns.sig), float(dns.bak), float(dns.ovrl)
+                    ep["dnsmos_p808"] = float(dns.p808 or 0.0)
+                    ep["mixture_dnsmos_ovrl"], ep["mixture_dnsmos_bak"] = float(mdns.ovrl), float(mdns.bak)
+                if spk_embedder is not None:
+                    emb_e = spk_embedder.embed_one(est_act)
+                    emb_t = spk_embedder.embed_one(tar_act)
+                    emb_m = spk_embedder.embed_one(mix_w[act_mask])
                     ep["redimnet_sim_cos"] = float(np.dot(emb_e, emb_t))
+                    ep["mixture_redimnet_sim_cos"] = float(np.dot(emb_m, emb_t))
 
             for k, v in ep.items():
                 if isinstance(v, (int, float)) and np.isfinite(v):
