@@ -21,10 +21,17 @@ def _si_sdr_db(est: np.ndarray, ref: np.ndarray) -> float:
     e_s = float(np.dot(s, s))
     if e_s < 1e-9:
         return float("nan")
-    alpha = float(np.dot(sh, s)) / (e_s + 1e-12)
+    e_sh = float(np.dot(sh, sh))
+    if e_sh <= max(1e-12, 1e-10 * e_s):
+        return -30.0
+    alpha = float(np.dot(sh, s)) / e_s
     proj = alpha * s
     err = sh - proj
-    return float(10.0 * np.log10((np.dot(proj, proj) + 1e-12) / (np.dot(err, err) + 1e-12)))
+    num = float(np.dot(proj, proj))
+    den = float(np.dot(err, err))
+    if num <= 1e-12 * e_sh:
+        return -30.0
+    return float(max(-30.0, 10.0 * np.log10(num / max(den, 1e-12 * num))))
 
 
 def _ss_sdr_db(est: np.ndarray, ref: np.ndarray) -> float:

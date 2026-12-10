@@ -150,3 +150,17 @@ def test_estoi_4regime_metrics_and_hardware_profiler() -> None:
     prof = profile_model_complexity_and_rtf(model, torch.device("cpu"), duration_sec=1.0, measure_cpu_1thread=True)
     assert prof["deploy_params_m"] > 0.0 and prof["macs_g_per_sec"] > 0.0
     assert prof["causality_perturbation_max_err"] < 1e-6 and prof["streaming_step_equiv_max_err"] < 1e-5
+
+
+def test_profiler_si_sdr_penalizes_all_zero_mute_estimate() -> None:
+    """All-zero muted estimate on negative-SIR mixture must score < -20 dB SI-SDRi, never 0/0 = 0 dB."""
+    spf = 640
+    t = np.arange(30 * spf, dtype=np.float32) / 16000.0
+    tar = (0.18 * np.sin(2.0 * np.pi * 210.0 * t)).astype(np.float32)
+    interf = (0.32 * np.sin(2.0 * np.pi * 370.0 * t)).astype(np.float32)
+    mix = tar + interf
+    gt_pvad = np.ones(30, dtype=np.float32)
+    pred_pvad = np.zeros(30, dtype=np.float32)
+    zeros = np.zeros_like(tar)
+    m4 = compute_4regime_episode_metrics(zeros, tar, mix, gt_pvad, pred_pvad)
+    assert m4["ss_si_sdri_db"] < -20.0

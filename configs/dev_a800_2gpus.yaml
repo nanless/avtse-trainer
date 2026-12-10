@@ -1,15 +1,20 @@
 # ==============================================================================
-# dev_a800_2gpus Production Training Configuration (2x NVIDIA A800-SXM4-80GB)
-# Directly binds to real Meta AV-HuBERT Large checkpoints & avtse-data-engine
+# dev_a800_2gpus Baseline Reference Configuration (AVTFGridNetV2 on 2x A800-80GB)
+# Directly binds to real Meta AV-HuBERT Large checkpoints & avtse_curated_v2
 # ==============================================================================
 
 experiment:
   name: "av_tfgridnet_v2_avhubert_large_a800"
   output_dir: "/root/group-shared/voiceprint/exp/avtse_trainer/av_tfgridnet_v2_avhubert_large"
 
+model:
+  arch: "av_tfgridnet_v2"
+
 data:
-  curated_dirs:
-    - "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v1/avspeech"
+  train_curated_dirs:
+    - "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2/avspeech_train"
+  val_curated_dirs:
+    - "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v2/avspeech_test"
   batch_size: 4
   num_workers: 8
   train_episode_min_s: 16.0
@@ -18,10 +23,7 @@ data:
 
 visual:
   mode: "dual_avhubert_face"
-  # Verified local Meta AV-HuBERT Large checkpoint on dev_a800_2gpus (loaded natively without fairseq!)
   avhubert_ckpt_path: "/root/code/github_repos/MMS-LLaMA-fork/pretrained_models/avhubert/large_vox_iter5.pt"
-  # Alternative noise-augmented AV-HuBERT Large checkpoint also verified on dev_a800_2gpus:
-  # avhubert_ckpt_path: "/root/code/github_repos/whisper-flamingo-fork/models/large_noise_pt_noise_ft_433h_only_weights.pt"
   avhubert_output_layer: 18
   freeze_avhubert: true
   use_lora: true
