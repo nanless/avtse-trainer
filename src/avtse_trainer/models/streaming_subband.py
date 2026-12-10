@@ -191,7 +191,7 @@ class CausalAVSubbandStreamNet(nn.Module):
         self, spec_btf: torch.Tensor, crm_ri: torch.Tensor, res_ri: torch.Tensor, pvad_100hz: torch.Tensor
     ) -> torch.Tensor:
         p = pvad_100hz.view(crm_ri.shape[0], 1, crm_ri.shape[2], 1)
-        crm_g = (crm_ri * (0.015 + 0.985 * p)).float()
+        crm_g = (crm_ri * (0.15 + 0.85 * p)).float()
         res_g = (res_ri * p).float()
         sr_in, si_in = spec_btf.real.float(), spec_btf.imag.float()
         er = sr_in * crm_g[:, 0] - si_in * crm_g[:, 1] + res_g[:, 0]

@@ -128,6 +128,7 @@ class UnboundedGLUCRMHead(nn.Module):
             raw = dec(grid_bctk[:, :, :, b_idx].transpose(1, 2))  # (B, T, 8*bw)
             val, gate = raw.chunk(2, dim=-1)
             out = (val * torch.sigmoid(gate)).view(B, T, 4, bw).permute(0, 2, 1, 3)
-            crm_parts.append(out[:, :2])
+            mr_mi = torch.stack([0.5 + out[:, 0], out[:, 1]], dim=1)
+            crm_parts.append(mr_mi)
             res_parts.append(out[:, 2:])
         return torch.cat(crm_parts, dim=-1), torch.cat(res_parts, dim=-1)

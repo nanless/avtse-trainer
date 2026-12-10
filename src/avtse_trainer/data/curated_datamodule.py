@@ -184,7 +184,9 @@ def build_avtse_dataloaders(
     tr_extra = {"silent_face_by_speaker": tr_spk_sil} if has_spk_kw else {}
     va_extra = {"silent_face_by_speaker": va_spk_sil} if has_spk_kw else {}
 
+    extra_mix = dict(cfg.get("data.mix_cfg") or {})
     train_mix_cfg = {
+        **extra_mix,
         "episode_min_s": float(cfg.get("data.train_episode_min_s", 15.0)),
         "episode_max_s": float(cfg.get("data.train_episode_max_s", 24.0)),
     }
@@ -199,6 +201,7 @@ def build_avtse_dataloaders(
     val_ds = LongFormAVTSEDataset(
         val_pool,
         silent_face_pool=silent_pool,
+        mix_cfg=extra_mix,
         fixed_duration_s=float(cfg.get("data.val_episode_s", 16.0)),
         epoch_length=int(cfg.get("data.val_epoch_length", 200)),
         seed=int(cfg.get("experiment.seed", 2026)) + 99991,

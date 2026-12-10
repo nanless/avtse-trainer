@@ -154,7 +154,7 @@ class AVRoGridNetLarge(nn.Module):
         pvad_100hz = F.interpolate(
             pvad_prob_25hz.view(B, 1, T_f), size=T_stft, mode="linear", align_corners=False
         ).unsqueeze(-1)
-        crm_ri = crm_ri * (0.015 + 0.985 * pvad_100hz)
+        crm_ri = crm_ri * (0.15 + 0.85 * pvad_100hz)
         res_ri = res_ri * pvad_100hz
 
         with torch.amp.autocast(device_type=mix_wav.device.type, enabled=False):

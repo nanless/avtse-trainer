@@ -1,9 +1,9 @@
 # Production Low-Latency Causal Streaming SOTA (`Streaming` Edition: CausalAVSubbandStreamNet)
 
 experiment:
-  name: "causal_av_subband_stream_a800"
+  name: "causal_av_subband_stream_v2_a800"
   seed: 2026
-  output_dir: "/root/group-shared/voiceprint/exp/avtse_trainer/causal_av_subband_stream_a800"
+  output_dir: "/root/group-shared/voiceprint/exp/avtse_trainer/causal_av_subband_stream_v2_a800"
 
 model:
   arch: "causal_av_subband_stream"
@@ -17,10 +17,18 @@ data:
   train_episode_min_s: 8.0
   train_episode_max_s: 12.0
   val_episode_s: 10.0
-  train_epoch_length: 240
-  val_epoch_length: 48
+  train_epoch_length: 320
+  val_epoch_length: 64
   batch_size: 4
   num_workers: 4
+  mix_cfg:
+    sir_db_range: [-5.0, 10.0]
+    snr_db_range: [2.0, 20.0]
+    interferer_count_probs: [0.85, 0.15, 0.0]
+    visual_occlusion_prob: 0.12
+    full_visual_dropout_prob: 0.0
+    av_jitter_prob: 0.25
+    av_jitter_max_frames: 1
 
 visual:
   mode: "causal_dual_student"
@@ -43,7 +51,7 @@ separator:
   memory_open_pvad: 0.65
 
 optim:
-  epochs: 15
+  epochs: 30
   lr_separator: 1.5e-3
   lr_visual_face: 1.5e-3
   weight_decay: 1.0e-2
@@ -52,3 +60,17 @@ optim:
   amp_dtype: "bfloat16"
   ema_decay: 0.995
   grad_accum_steps: 1
+
+loss:
+  stft_weight: 0.60
+  stft_compress_exp: 0.30
+  over_suppress_weight: 0.45
+  silent_weight: 0.035
+  pvad_bce_weight: 0.65
+
+inference:
+  window_sec: 12.0
+  hop_sec: 6.0
+  hysteresis_open_thresh: 0.30
+  hysteresis_close_thresh: 0.14
+  min_hold_frames_25hz: 6

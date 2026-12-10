@@ -267,7 +267,7 @@ class AVTSETrainer:
         for req_k in ("val_loss", "active_si_sdri_db", "silent_esr_db", "fer"):
             summary.setdefault(req_k, 0.0)
         summary["composite_score"] = round(
-            summary["active_si_sdri_db"] - 0.25 * summary["silent_esr_db"] - 5.0 * summary["fer"], 4
+            summary["active_si_sdri_db"] + 0.12 * min(max(summary["silent_esr_db"], -20.0), 35.0) - 2.5 * summary["fer"], 4
         )
         return summary
 
