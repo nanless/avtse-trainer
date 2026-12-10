@@ -90,6 +90,8 @@ class CausalDualFaceLipStudent(nn.Module):
         )
         self.out_norm = nn.LayerNorm(self.fused_dim)
         self.pvad_head = nn.Linear(self.fused_dim + 1, 1)
+        self.lip_rel_head = nn.Sequential(nn.Linear(self.fused_dim + 1, 64), nn.GELU(), nn.Linear(64, 1))
+        nn.init.constant_(self.lip_rel_head[-1].bias, 2.0)
 
     def init_caches(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> list[torch.Tensor]:
         return [
@@ -118,12 +120,17 @@ class CausalDualFaceLipStudent(nn.Module):
         for blk in self.tcn_blocks:
             h = blk.forward_batch(h)
         fused = self.out_norm(h)
-        vis_pvad = self.pvad_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)
+        rel_in = torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)
+        vis_rel_logits = self.lip_rel_head(rel_in).squeeze(-1)
+        c_vis = vis_prior * torch.sigmoid(vis_rel_logits)
+        vis_pvad = self.pvad_head(torch.cat([fused, c_vis.unsqueeze(-1)], dim=-1)).squeeze(-1)
         return {
             "visual_feat_25hz": fused,
             "visual_pvad_logits_25hz": vis_pvad,
+            "vis_rel_logits_25hz": vis_rel_logits,
+            "frame_presence_25hz": vis_prior,
             "lip_gate_alpha_25hz": alpha_mean,
-            "vis_prior_25hz": vis_prior,
+            "vis_prior_25hz": c_vis,
             "lip_88_5d": lip_88_5d,
         }
 
@@ -136,13 +143,17 @@ class CausalDualFaceLipStudent(nn.Module):
             h, nc = blk.forward_step(h, c)
             new_caches.append(nc)
         fused = self.out_norm(h)
-        vis_pvad = self.pvad_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)
+        vis_rel_logits = self.lip_rel_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)
+        c_vis = vis_prior * torch.sigmoid(vis_rel_logits)
+        vis_pvad = self.pvad_head(torch.cat([fused, c_vis.unsqueeze(-1)], dim=-1)).squeeze(-1)
         return (
             {
                 "visual_feat_25hz": fused,
                 "visual_pvad_logits_25hz": vis_pvad,
+                "vis_rel_logits_25hz": vis_rel_logits,
+                "frame_presence_25hz": vis_prior,
                 "lip_gate_alpha_25hz": alpha_mean,
-                "vis_prior_25hz": vis_prior,
+                "vis_prior_25hz": c_vis,
             },
             new_caches,
         )

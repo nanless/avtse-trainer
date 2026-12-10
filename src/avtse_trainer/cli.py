@@ -1,4 +1,4 @@
-"""Unified CLI entrypoints for `avtse-trainer`: `avtse-train`, `avtse-eval`, `avtse-infer`, `avtse-benchmark`, `avtse-trainer-verify`."""
+"""Unified CLI entrypoints for `avtse-trainer`: `avtse-train`, `avtse-eval`, `avtse-infer`, `avtse-benchmark`, `avtse-export-onnx`, `avtse-trainer-verify`."""
 from __future__ import annotations
 
 import argparse
@@ -17,8 +17,10 @@ from avtse_trainer.engine.inference import (
     infer_causal_streaming,
     infer_longform_stream,
 )
+from avtse_trainer.engine.onnx_export import export_and_verify_avtse_onnx
 from avtse_trainer.engine.profiler_and_eval import (
     evaluate_model_full_benchmark,
+    evaluate_post_lock_occlusion_matrix,
     profile_model_complexity_and_rtf,
 )
 from avtse_trainer.engine.trainer import AVTSETrainer, load_trained_weights
@@ -131,11 +133,13 @@ def main_infer() -> None:
 
 
 def main_benchmark() -> None:
-    """Full reproducible 4-regime + DNSMOS + ReDimNet2 + Complexity/Latency/RTF/Causality benchmark."""
-    ap = argparse.ArgumentParser(description="Run full acoustic + hardware benchmark on held-out episodes")
+    """Full reproducible 4-regime + 3x3 Post-Lock Occlusion + DNSMOS + ReDimNet2 + Latency/RTF/Causality benchmark."""
+    ap = argparse.ArgumentParser(description="Run full acoustic + occlusion + hardware benchmark on held-out episodes")
     ap.add_argument("--config", required=True)
     ap.add_argument("--checkpoint", default=None)
     ap.add_argument("--max-batches", type=int, default=40)
+    ap.add_argument("--occlusion-batches", type=int, default=12)
+    ap.add_argument("--no-occlusion-eval", action="store_true")
     ap.add_argument("--out-json", default=None)
     ap.add_argument("--dnsmos-primary", default="/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/sig_bak_ovr.onnx")
     ap.add_argument("--dnsmos-p808", default="/root/code/github_repos/DNS-Challenge/DNSMOS/DNSMOS/model_v8.onnx")
@@ -155,23 +159,77 @@ def main_benchmark() -> None:
 
     _, val_loader, pool_stats = build_avtse_dataloaders(cfg, allow_synthetic_fallback=False)
     hw = profile_model_complexity_and_rtf(model, device, duration_sec=4.0, measure_cpu_1thread=True)
+    open_th = float(cfg.get("inference.hysteresis_open_thresh", 0.30))
+    close_th = float(cfg.get("inference.hysteresis_close_thresh", 0.14))
+    hold_f = int(cfg.get("inference.min_hold_frames_25hz", 6))
     ac = evaluate_model_full_benchmark(
         model,
         val_loader,
         device,
         max_batches=args.max_batches,
-        open_thresh=float(cfg.get("inference.hysteresis_open_thresh", 0.45)),
-        close_thresh=float(cfg.get("inference.hysteresis_close_thresh", 0.25)),
-        min_hold_frames=int(cfg.get("inference.min_hold_frames_25hz", 4)),
+        open_thresh=open_th,
+        close_thresh=close_th,
+        min_hold_frames=hold_f,
         dnsmos_primary_onnx=args.dnsmos_primary,
         dnsmos_p808_onnx=args.dnsmos_p808,
         redimnet_onnx=args.redimnet_onnx,
     )
-    report = {"checkpoint": args.checkpoint, "checkpoint_meta": ckpt_meta, "pool_stats": pool_stats, "hardware": hw, "metrics": ac}
+    occ = None
+    if not args.no_occlusion_eval:
+        occ = evaluate_post_lock_occlusion_matrix(
+            model,
+            val_loader,
+            device,
+            max_batches=args.occlusion_batches,
+            open_thresh=open_th,
+            close_thresh=close_th,
+            min_hold_frames=hold_f,
+        )
+    report = {
+        "checkpoint": args.checkpoint,
+        "checkpoint_meta": ckpt_meta,
+        "pool_stats": pool_stats,
+        "hardware": hw,
+        "metrics": ac,
+        "occlusion_3x3_benchmark": occ,
+    }
     if args.out_json:
         Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
         Path(args.out_json).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(report, indent=2, ensure_ascii=False), flush=True)
+
+
+def main_export_onnx() -> None:
+    """Export pure real-valued (`opset 17`, zero Complex64/DFT) ONNX graph & verify ORT parity."""
+    ap = argparse.ArgumentParser(description="Export AV-TSE model to pure real-valued opset-17 ONNX & verify with ORT")
+    ap.add_argument("--config", required=True, help="Path to YAML config (e.g. configs/streaming_a800.yaml)")
+    ap.add_argument("--checkpoint", default=None, help="Optional trained .pt checkpoint")
+    ap.add_argument("--out-onnx", required=True, help="Destination .onnx file path")
+    ap.add_argument(
+        "--mode",
+        default="auto",
+        choices=("auto", "streaming_step_40ms", "streaming_batch", "offline_window"),
+    )
+    ap.add_argument("--opset", type=int, default=17)
+    ap.add_argument("--verify-steps", type=int, default=25)
+    ap.add_argument("--set", action="append", default=[])
+    args = ap.parse_args()
+
+    cfg = load_trainer_config(args.config, overrides=args.set)
+    if cfg.get("visual.mode") == "causal_dual_student":
+        cfg.set_dotted("visual.avhubert_ckpt_path", "")
+    model = build_avtse_model(cfg).cpu().eval()
+    if args.checkpoint and Path(args.checkpoint).is_file():
+        load_trained_weights(model, args.checkpoint, use_ema=True, inference_only=True)
+
+    receipt = export_and_verify_avtse_onnx(
+        model,
+        args.out_onnx,
+        mode=args.mode,
+        opset_version=args.opset,
+        verify_steps=args.verify_steps,
+    )
+    print(json.dumps(receipt, indent=2, ensure_ascii=False), flush=True)
 
 
 def main_verify() -> None:
@@ -227,3 +285,8 @@ def main_verify() -> None:
             ensure_ascii=False,
         )
     )
+
+
+if __name__ == "__main__":
+    main_train()
+

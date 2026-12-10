@@ -27,6 +27,7 @@ class MultiResSilenceAwareAVTSELoss(nn.Module):
         silent_weight: float = 0.08,
         silent_soft_floor: float = 3.1622776e-4,  # -35 dB relative energy floor
         pvad_bce_weight: float = 0.25,
+        vis_rel_bce_weight: float = 0.20,
         sdr_max_db: float = 30.0,
     ) -> None:
         super().__init__()
@@ -36,6 +37,7 @@ class MultiResSilenceAwareAVTSELoss(nn.Module):
         self.silent_weight = float(silent_weight)
         self.silent_soft_floor = float(silent_soft_floor)
         self.pvad_bce_weight = float(pvad_bce_weight)
+        self.vis_rel_bce_weight = float(vis_rel_bce_weight)
         self.tau_max = float(10.0 ** (-float(sdr_max_db) / 10.0))
         self.resolutions = ((256, 64, 256), (512, 160, 400), (1024, 256, 1024))
         for n_fft, _, win in self.resolutions:
@@ -58,6 +60,8 @@ class MultiResSilenceAwareAVTSELoss(nn.Module):
         target_pvad_25hz: torch.Tensor,
         *,
         pred_pvad_logits_25hz: torch.Tensor | None = None,
+        pred_vis_rel_logits_25hz: torch.Tensor | None = None,
+        occlusion_severity_25hz: torch.Tensor | None = None,
         valid_frames_25hz: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         with torch.amp.autocast(device_type=est_audio.device.type, enabled=False):
@@ -130,12 +134,20 @@ class MultiResSilenceAwareAVTSELoss(nn.Module):
             else:
                 loss_pvad = est.new_zeros(())
 
+            if pred_vis_rel_logits_25hz is not None and occlusion_severity_25hz is not None:
+                y_vis = (1.0 - occlusion_severity_25hz.float().clamp(0.0, 1.0))
+                vrel_raw = F.binary_cross_entropy_with_logits(pred_vis_rel_logits_25hz.float(), y_vis, reduction="none")
+                loss_vis_rel = (vrel_raw * v_mask_25).sum() / v_mask_25.sum().clamp_min(1.0)
+            else:
+                loss_vis_rel = est.new_zeros(())
+
             total = (
                 loss_sdr
                 + self.stft_weight * loss_stft
                 + self.over_suppress_weight * over_acc
                 + self.silent_weight * loss_sil
                 + self.pvad_bce_weight * loss_pvad
+                + self.vis_rel_bce_weight * loss_vis_rel
             )
             return {
                 "loss": total,
@@ -144,4 +156,5 @@ class MultiResSilenceAwareAVTSELoss(nn.Module):
                 "loss_over_suppress": over_acc.detach(),
                 "loss_silent_energy": loss_sil.detach(),
                 "loss_pvad_bce": loss_pvad.detach(),
+                "loss_vis_rel_bce": loss_vis_rel.detach(),
             }

@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from avtse_trainer.config import TrainerConfig
 from avtse_trainer.models.erb_bandsplit import PsychoacousticERBBandSplit, UnboundedGLUCRMHead
 from avtse_trainer.models.rope_blocks import TriPathRoPELocoformerBlock
-from avtse_trainer.models.speaker_memory import BidirectionalVerifiedSpeakerMemory
+from avtse_trainer.models.speaker_memory import BidirectionalVerifiedSpeakerMemory, apply_training_post_lock_visual_mask
 from avtse_trainer.models.visual_frontend import DualStreamVisualFrontend
 
 
@@ -68,15 +68,16 @@ class AVRoGridNetLarge(nn.Module):
             ]
         )
         self.aud_25hz_pool = nn.Linear(self.emb_dim, 128)
+        self.prelim_pvad_head = nn.Linear(128 + self.fused_vis_dim + 2, 1)
         self.multimodal_pvad_head = nn.Sequential(
-            nn.Linear(128 + self.fused_vis_dim + 2, 128),
+            nn.Linear(128 + self.fused_vis_dim + 4, 128),
             nn.GELU(),
             nn.Linear(128, 1),
         )
         self.speaker_memory = BidirectionalVerifiedSpeakerMemory(
             128,
             open_pvad=float(cfg.get("separator.memory_open_pvad", 0.65)),
-            min_vis=0.35,
+            min_vis=0.40,
             min_cos=0.35,
         )
         self.mem_to_grid = nn.Linear(128, self.emb_dim)
@@ -110,50 +111,46 @@ class AVRoGridNetLarge(nn.Module):
         mix_wav = mixture_audio[:, :n_samples]
 
         vis_out = self.visual_frontend(target_video, valid_frames_25hz=valid_frames_25hz)
-        vis_25hz = vis_out["visual_feat_25hz"]
+        vis_raw = vis_out["visual_feat_25hz"]
         vis_pvad_prior = vis_out["visual_pvad_logits_25hz"]
-        vis_prior = vis_out["vis_prior_25hz"]
+        c_vis = vis_out["vis_prior_25hz"]
+        if self.training:
+            vis_raw, c_vis = apply_training_post_lock_visual_mask(vis_raw, c_vis, mask_prob=0.30)
+        vis_25hz = vis_raw * c_vis.unsqueeze(-1)
 
         with torch.amp.autocast(device_type=mix_wav.device.type, enabled=False):
             mix_f32 = mix_wav.float()
             win = self.stft_window.to(device=mix_f32.device, dtype=torch.float32)
-            spec = torch.stft(
-                mix_f32, self.n_fft, self.hop_length, self.win_length, window=win, center=True, return_complex=True
-            )
+            spec = torch.stft(mix_f32, self.n_fft, self.hop_length, self.win_length, window=win, center=True, return_complex=True)
             spec_ri = torch.stack([spec.real, spec.imag], dim=1)
 
         x_in = spec_ri.permute(0, 1, 3, 2).to(dtype=vis_25hz.dtype)
         T_stft = x_in.shape[2]
-        vis_100hz = F.interpolate(
-            vis_25hz.transpose(1, 2), size=T_stft, mode="linear", align_corners=False
-        ).transpose(1, 2)
+        vis_100hz = F.interpolate(vis_25hz.transpose(1, 2), size=T_stft, mode="linear", align_corners=False).transpose(1, 2)
 
-        grid = self.erb_split(x_in)  # (B, C, T_stft, K)
+        grid = self.erb_split(x_in)
         for blk in self.early_blocks:
             grid = blk(grid, vis_100hz)
 
         pooled_25hz = F.interpolate(grid.mean(dim=-1), size=T_f, mode="linear", align_corners=False).transpose(1, 2)
         aud_desc_25hz = F.gelu(self.aud_25hz_pool(pooled_25hz))
+        prelim_p = torch.sigmoid(self.prelim_pvad_head(torch.cat([aud_desc_25hz, vis_25hz, (vis_pvad_prior * c_vis).unsqueeze(-1), c_vis.unsqueeze(-1)], dim=-1)).squeeze(-1))
+        mem_cos_25hz, has_pin_25hz = self.speaker_memory.compute_affinity(aud_desc_25hz, prelim_p, c_vis, initial_memory=initial_speaker_memory)
+
         pvad_logits_25hz = self.multimodal_pvad_head(
-            torch.cat([aud_desc_25hz, vis_25hz, vis_pvad_prior.unsqueeze(-1), vis_prior.unsqueeze(-1)], dim=-1)
+            torch.cat([aud_desc_25hz, vis_25hz, (vis_pvad_prior * c_vis).unsqueeze(-1), c_vis.unsqueeze(-1), mem_cos_25hz.unsqueeze(-1), has_pin_25hz.unsqueeze(-1)], dim=-1)
         ).squeeze(-1)
         pvad_prob_25hz = torch.sigmoid(pvad_logits_25hz)
 
-        mem_mod_25hz, updated_memory = self.speaker_memory(
-            aud_desc_25hz, pvad_prob_25hz, vis_prior, initial_memory=initial_speaker_memory
-        )
-        mem_bias_100hz = F.interpolate(
-            self.mem_to_grid(mem_mod_25hz).transpose(1, 2), size=T_stft, mode="linear", align_corners=False
-        ).unsqueeze(-1)
+        mem_mod_25hz, updated_memory = self.speaker_memory(aud_desc_25hz, pvad_prob_25hz, c_vis, initial_memory=initial_speaker_memory)
+        mem_bias_100hz = F.interpolate(self.mem_to_grid(mem_mod_25hz).transpose(1, 2), size=T_stft, mode="linear", align_corners=False).unsqueeze(-1)
         grid = grid + mem_bias_100hz
 
         for blk in self.late_blocks:
             grid = blk(grid, vis_100hz)
 
         crm_ri, res_ri = self.decoder(grid)
-        pvad_100hz = F.interpolate(
-            pvad_prob_25hz.view(B, 1, T_f), size=T_stft, mode="linear", align_corners=False
-        ).unsqueeze(-1)
+        pvad_100hz = F.interpolate(pvad_prob_25hz.view(B, 1, T_f), size=T_stft, mode="linear", align_corners=False).unsqueeze(-1)
         crm_ri = crm_ri * (0.15 + 0.85 * pvad_100hz)
         res_ri = res_ri * pvad_100hz
 
@@ -161,22 +158,17 @@ class AVRoGridNetLarge(nn.Module):
             cf = crm_ri.permute(0, 1, 3, 2).float()
             rf = res_ri.permute(0, 1, 3, 2).float()
             sr_in, si_in = spec.real, spec.imag
-            est_real = sr_in * cf[:, 0] - si_in * cf[:, 1] + rf[:, 0]
-            est_imag = sr_in * cf[:, 1] + si_in * cf[:, 0] + rf[:, 1]
             est_wav = torch.istft(
-                torch.complex(est_real, est_imag),
-                n_fft=self.n_fft,
-                hop_length=self.hop_length,
-                win_length=self.win_length,
-                window=win,
-                center=True,
-                length=n_samples,
+                torch.complex(sr_in * cf[:, 0] - si_in * cf[:, 1] + rf[:, 0], sr_in * cf[:, 1] + si_in * cf[:, 0] + rf[:, 1]),
+                n_fft=self.n_fft, hop_length=self.hop_length, win_length=self.win_length, window=win, center=True, length=n_samples,
             )
 
         return {
             "est_audio": est_wav,
             "pvad_logits_25hz": pvad_logits_25hz.float(),
             "pvad_prob_25hz": pvad_prob_25hz.float(),
+            "vis_rel_logits_25hz": vis_out["vis_rel_logits_25hz"].float(),
+            "vis_prior_25hz": c_vis.float(),
             "lip_gate_alpha_25hz": vis_out["lip_gate_alpha_25hz"].float(),
             "distill_loss": vis_out["distill_loss"].float(),
             "speaker_memory": updated_memory.detach(),

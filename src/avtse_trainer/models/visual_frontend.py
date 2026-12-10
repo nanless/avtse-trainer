@@ -143,6 +143,8 @@ class DualStreamVisualFrontend(nn.Module):
         self.out_norm = nn.LayerNorm(fused_dim)
         pvad_in = fused_dim + (face_dim if self.face_encoder is not None else 0)
         self.visual_pvad_head = nn.Linear(pvad_in, 1)
+        self.lip_rel_head = nn.Sequential(nn.Linear(fused_dim + 1, 64), nn.GELU(), nn.Linear(64, 1))
+        nn.init.constant_(self.lip_rel_head[-1].bias, 2.0)
 
     def _encode_avhubert(self, lip_88_5d: torch.Tensor, pad_mask: torch.Tensor | None) -> torch.Tensor:
         assert self.avhubert is not None
@@ -207,6 +209,8 @@ class DualStreamVisualFrontend(nn.Module):
                 "visual_pvad_logits_25hz": sout["visual_pvad_logits_25hz"],
                 "lip_gate_alpha_25hz": sout["lip_gate_alpha_25hz"],
                 "vis_prior_25hz": sout["vis_prior_25hz"],
+                "vis_rel_logits_25hz": sout["vis_rel_logits_25hz"],
+                "frame_presence_25hz": sout["frame_presence_25hz"],
                 "distill_loss": distill_loss,
             }
 
@@ -220,7 +224,9 @@ class DualStreamVisualFrontend(nn.Module):
                 "visual_feat_25hz": fused,
                 "visual_pvad_logits_25hz": self.visual_pvad_head(fused).squeeze(-1),
                 "lip_gate_alpha_25hz": torch.ones((B, T), device=fused.device, dtype=fused.dtype),
-                "vis_prior_25hz": vis_prior,
+                "vis_rel_logits_25hz": (vrel := self.lip_rel_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)),
+                "frame_presence_25hz": vis_prior,
+                "vis_prior_25hz": vis_prior * torch.sigmoid(vrel),
                 "distill_loss": distill_loss,
             }
 
@@ -235,7 +241,9 @@ class DualStreamVisualFrontend(nn.Module):
                 "visual_feat_25hz": fused,
                 "visual_pvad_logits_25hz": self.visual_pvad_head(torch.cat([fused, face_raw], dim=-1)).squeeze(-1),
                 "lip_gate_alpha_25hz": torch.zeros((B, T), device=fused.device, dtype=fused.dtype),
-                "vis_prior_25hz": vis_prior,
+                "vis_rel_logits_25hz": (vrel := self.lip_rel_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)),
+                "frame_presence_25hz": vis_prior,
+                "vis_prior_25hz": vis_prior * torch.sigmoid(vrel),
                 "distill_loss": distill_loss,
             }
 
@@ -247,6 +255,8 @@ class DualStreamVisualFrontend(nn.Module):
             "visual_feat_25hz": fused,
             "visual_pvad_logits_25hz": self.visual_pvad_head(torch.cat([fused, face_raw], dim=-1)).squeeze(-1),
             "lip_gate_alpha_25hz": alpha.mean(dim=-1),
-            "vis_prior_25hz": vis_prior,
+            "vis_rel_logits_25hz": (vrel := self.lip_rel_head(torch.cat([fused, vis_prior.unsqueeze(-1)], dim=-1)).squeeze(-1)),
+            "frame_presence_25hz": vis_prior,
+            "vis_prior_25hz": vis_prior * torch.sigmoid(vrel),
             "distill_loss": distill_loss,
         }

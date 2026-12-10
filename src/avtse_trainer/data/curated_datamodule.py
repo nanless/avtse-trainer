@@ -98,6 +98,9 @@ def _scan_single_pool(
                     face_rgb=face,
                     clean_audio_16k=wav[: len(face) * 640],
                     silent_face_rgb=sil_frames if len(sil_frames) >= 4 else None,
+                    brouhaha_c50_db=float(data["brouhaha_c50_db"]) if ("brouhaha_c50_db" in data.files and np.isfinite(float(data["brouhaha_c50_db"]))) else None,
+                    real_occlusion_type_25hz=data["occlusion_type_25hz"] if "occlusion_type_25hz" in data.files else None,
+                    real_occlusion_severity_25hz=data["occlusion_severity_25hz"] if "occlusion_severity_25hz" in data.files else None,
                 )
             )
     return items, silent_pool, silent_by_spk

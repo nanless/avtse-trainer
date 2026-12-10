@@ -21,7 +21,7 @@ class BidirectionalVerifiedSpeakerMemory(nn.Module):
         self,
         mem_dim: int = 128,
         open_pvad: float = 0.65,
-        min_vis: float = 0.35,
+        min_vis: float = 0.40,
         min_cos: float = 0.35,
     ) -> None:
         super().__init__()
@@ -66,6 +66,16 @@ class BidirectionalVerifiedSpeakerMemory(nn.Module):
         mod = F.gelu(self.proj_mod(torch.cat([aud_desc_25hz, proto_exp], dim=-1)))
         return mod, proto
 
+    def compute_affinity(
+        self, aud_desc_25hz: torch.Tensor, prelim_pvad_25hz: torch.Tensor, vis_prior_25hz: torch.Tensor,
+        *, initial_memory: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        _, proto = self.forward(aud_desc_25hz, prelim_pvad_25hz, vis_prior_25hz, initial_memory=initial_memory)
+        e = F.normalize(self.proj_in(aud_desc_25hz), dim=-1, eps=1e-6)
+        has_pin = (proto.abs().sum(dim=-1, keepdim=True) > 1e-5).to(aud_desc_25hz.dtype).expand(-1, aud_desc_25hz.shape[1])
+        cos_sim = (e * proto.unsqueeze(1)).sum(dim=-1) * has_pin
+        return cos_sim, has_pin
+
 
 class CausalPinnedSpeakerMemory(nn.Module):
     """Strictly Causal Tri-Gated Pinned-EMA Speaker Memory (`0.5 * m_init + 0.5 * m_ema`)."""
@@ -75,7 +85,7 @@ class CausalPinnedSpeakerMemory(nn.Module):
         mem_dim: int = 96,
         momentum: float = 0.94,
         open_pvad: float = 0.65,
-        min_vis: float = 0.35,
+        min_vis: float = 0.40,
         min_cos: float = 0.30,
     ) -> None:
         super().__init__()
@@ -86,6 +96,16 @@ class CausalPinnedSpeakerMemory(nn.Module):
         self.min_cos = float(min_cos)
         self.proj_in = nn.Linear(self.mem_dim, self.mem_dim)
         self.proj_mod = nn.Linear(self.mem_dim * 2, self.mem_dim)
+
+    def query_step_affinity(
+        self, aud_b1d: torch.Tensor, state: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m_init, m_ema, has_init = state
+        e = F.normalize(self.proj_in(aud_b1d.squeeze(1)), dim=-1, eps=1e-6)
+        pinned = F.normalize(0.5 * m_init + 0.5 * m_ema, dim=-1, eps=1e-6)
+        hp = has_init.to(aud_b1d.dtype)
+        cos_s = ((e * pinned).sum(dim=-1, keepdim=True) * hp)
+        return cos_s, hp
 
     def init_state(
         self, batch_size: int, device: torch.device, dtype: torch.dtype, initial_memory: torch.Tensor | None = None
@@ -142,3 +162,32 @@ class CausalPinnedSpeakerMemory(nn.Module):
             )
             mods.append(m_t)
         return torch.cat(mods, dim=1), proto, st
+
+
+def apply_training_post_lock_visual_mask(
+    vis_25hz: torch.Tensor,
+    c_vis_25hz: torch.Tensor,
+    *,
+    mask_prob: float = 0.30,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Training-time post-lock feature-level occlusion augmentation (hard dropout + static decoy leakage)."""
+    B, T, _ = vis_25hz.shape
+    if T < 40 or mask_prob <= 0.0:
+        return vis_25hz, c_vis_25hz
+    v_out = vis_25hz.clone()
+    c_out = c_vis_25hz.clone()
+    for b in range(B):
+        if float(torch.rand((), device=vis_25hz.device).item()) >= mask_prob:
+            continue
+        t_lock = min(T - 12, int(torch.randint(20, max(21, min(60, T // 2)), (), device=vis_25hz.device).item()))
+        span = int(torch.randint(12, max(13, T - t_lock + 1), (), device=vis_25hz.device).item())
+        st = int(torch.randint(t_lock, max(t_lock + 1, T - span + 1), (), device=vis_25hz.device).item())
+        ed = min(T, st + span)
+        if float(torch.rand((), device=vis_25hz.device).item()) < 0.50:
+            v_out[b, st:ed] = 0.0
+            c_out[b, st:ed] = 0.0
+        else:
+            decoy_t = int(torch.randint(0, max(1, t_lock), (), device=vis_25hz.device).item())
+            v_out[b, st:ed] = vis_25hz[b, decoy_t : decoy_t + 1].detach()
+            c_out[b, st:ed] = torch.empty((ed - st,), device=vis_25hz.device, dtype=c_vis_25hz.dtype).uniform_(0.0, 0.10)
+    return v_out, c_out

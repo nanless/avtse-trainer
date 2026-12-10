@@ -411,7 +411,10 @@ def evaluate_model_full_benchmark(
                     mdns = dns_scorer.score_clip(mix_w[act_mask])
                     ep["dnsmos_sig"], ep["dnsmos_bak"], ep["dnsmos_ovrl"] = float(dns.sig), float(dns.bak), float(dns.ovrl)
                     ep["dnsmos_p808"] = float(dns.p808 or 0.0)
-                    ep["mixture_dnsmos_ovrl"], ep["mixture_dnsmos_bak"] = float(mdns.ovrl), float(mdns.bak)
+                    ep["mixture_dnsmos_sig"] = float(mdns.sig)
+                    ep["mixture_dnsmos_bak"] = float(mdns.bak)
+                    ep["mixture_dnsmos_ovrl"] = float(mdns.ovrl)
+                    ep["mixture_dnsmos_p808"] = float(mdns.p808 or 0.0)
                 if spk_embedder is not None:
                     emb_e = spk_embedder.embed_one(est_act)
                     emb_t = spk_embedder.embed_one(tar_act)
@@ -424,3 +427,181 @@ def evaluate_model_full_benchmark(
                     agg.setdefault(k, []).append(float(v))
 
     return {k: round(float(np.mean(vals)), 4) for k, vals in agg.items() if vals}
+
+
+def _inject_deterministic_post_lock_occlusion(
+    vid_f32_or_u8: torch.Tensor,
+    lock_frame: int,
+    occ_type: str,
+) -> torch.Tensor:
+    """Deterministic post-lock visual perturbation (`full_occlusion`, `half_occlusion`, `turn_away`)."""
+    out = vid_f32_or_u8.clone()
+    is_hwc = out.shape[-1] == 3
+    if not is_hwc:
+        # (B, T, 3, H, W) -> operate via HWC view
+        out_hwc = out.permute(0, 1, 3, 4, 2).contiguous()
+    else:
+        out_hwc = out
+    B, T, H, W, _ = out_hwc.shape
+    f0 = min(max(1, int(lock_frame)), T)
+    if f0 >= T:
+        return out
+    is_u8 = out_hwc.dtype == torch.uint8
+    scale = 255.0 if is_u8 else (255.0 if float(out_hwc.max().item()) > 2.0 else 1.0)
+
+    if occ_type == "full_occlusion":
+        # Preserve upper eyes [0:50%H], physically occlude lower face [50%H:100%H] (microphone/cup/mask)
+        y0 = int(round(0.50 * H))
+        val = int(round(0.16 * 255)) if is_u8 else (0.16 * scale)
+        out_hwc[:, f0:, y0:, :, :] = val
+    elif occ_type == "half_occlusion":
+        # Left/bottom 50% mouth half-plane occluded (hand/cup), leaving half lip corner visible
+        y0 = int(round(0.56 * H))
+        x_mid = int(round(0.54 * W))
+        val = int(round(0.28 * 255)) if is_u8 else (0.28 * scale)
+        out_hwc[:, f0:, y0:, :x_mid, :] = val
+    elif occ_type == "turn_away":
+        # Progressive yaw foreshortening -> profile/back-of-head turn-away (>75 deg yaw, zero mouth pixels)
+        span = T - f0
+        bg = out_hwc[:, f0 - 1 : f0, : int(0.20 * H), : int(0.20 * W), :].float().mean(dim=(2, 3), keepdim=True)
+        for dt in range(span):
+            prog = min(1.0, float(dt + 1) / 8.0)
+            keep_w = max(8, int(round(W * (1.0 - 0.78 * prog))))
+            src = out_hwc[:, f0 + dt : f0 + dt + 1].float().permute(0, 1, 4, 2, 3).reshape(B, 3, H, W)
+            comp = torch.nn.functional.interpolate(src, size=(H, keep_w), mode="bilinear", align_corners=False)
+            canvas = bg.squeeze(1).permute(0, 3, 1, 2).expand(B, 3, H, W).clone()
+            canvas[:, :, :, :keep_w] = (1.0 - 0.65 * prog) * comp + (0.65 * prog) * canvas[:, :, :, :keep_w]
+            # Mouth half turned out of camera view once yaw > 55 deg
+            canvas[:, :, int(0.52 * H) :, :, ] = bg.squeeze(1).permute(0, 3, 1, 2).expand(B, 3, H - int(0.52 * H), W)
+            restored = canvas.permute(0, 2, 3, 1).unsqueeze(1)
+            out_hwc[:, f0 + dt : f0 + dt + 1] = restored.clamp(0, 255).to(torch.uint8) if is_u8 else restored.to(out_hwc.dtype)
+    else:
+        raise ValueError(f"Unsupported occlusion type: {occ_type!r}")
+
+    return out_hwc if is_hwc else out_hwc.permute(0, 1, 4, 2, 3).contiguous()
+
+
+@torch.no_grad()
+def evaluate_post_lock_occlusion_matrix(
+    model: nn.Module,
+    val_loader: Any,
+    device: torch.device,
+    *,
+    lock_duration_sec: float = 2.0,
+    max_batches: int | None = 12,
+    open_thresh: float = 0.30,
+    close_thresh: float = 0.14,
+    min_hold_frames: int = 6,
+) -> dict[str, Any]:
+    """Evaluate `3 x 3` Post-Lock Lip-Occlusion Benchmark (`full_occlusion / half_occlusion / turn_away` x `0-2s / 2-5s / >5s`).
+
+    For every episode with active target speech before and after `t_lock = lock_duration_sec`, runs:
+      1. Matched unoccluded baseline forward pass -> per-bucket `unoccluded_si_sdri_db`
+      2. Counterfactual post-lock occluded pass (`full_occlusion`, `half_occlusion`, `turn_away`) ->
+         per-bucket `occluded_si_sdri_db`, `delta_si_sdri_db`, and `si_sdri_retention_pct`.
+    """
+    model.eval()
+    occ_types = ("full_occlusion", "half_occlusion", "turn_away")
+    buckets = (
+        ("0_2s", 0.0, 2.0),
+        ("2_5s", 2.0, 5.0),
+        ("gt_5s", 5.0, 1e6),
+    )
+    lock_f = max(25, int(round(lock_duration_sec * 25.0)))
+    spf = 640
+
+    records: dict[str, dict[str, dict[str, list[float]]]] = {
+        ot: {bk: {"unocc_si_sdri": [], "occ_si_sdri": []} for bk, _, _ in buckets}
+        for ot in occ_types
+    }
+
+    for b_idx, batch in enumerate(val_loader):
+        if max_batches is not None and b_idx >= max_batches:
+            break
+        mix = batch["mixture_audio"].to(device)
+        tar = batch["target_audio"].to(device)
+        vid = batch["target_video"].to(device)
+        pvad = batch["target_pvad"].to(device)
+        vf = batch["valid_frames_25hz"].to(device)
+
+        base_out = model(mix, vid, valid_frames_25hz=vf)
+        occ_outs = {
+            ot: model(mix, _inject_deterministic_post_lock_occlusion(vid, lock_f, ot), valid_frames_25hz=vf)
+            for ot in occ_types
+        }
+
+        for i in range(mix.shape[0]):
+            n_f = int(vf[i].item())
+            if n_f <= lock_f + 15:
+                continue
+            gt_p = pvad[i, :n_f].cpu().numpy() >= 0.5
+            # Require target speaker to have been seen & heard during [0, lock_f) to establish lock
+            if int(np.sum(gt_p[:lock_f])) < 10:
+                continue
+
+            n_s = n_f * spf
+            tar_w = tar[i, :n_s].cpu().numpy()
+            mix_w = mix[i, :n_s].cpu().numpy()
+            base_w = apply_causal_hysteresis_hold(
+                base_out["est_audio"][i, :n_s].cpu().numpy(),
+                base_out["pvad_prob_25hz"][i, :n_f].cpu().numpy(),
+                open_thresh=open_thresh,
+                close_thresh=close_thresh,
+                min_hold_frames=min_hold_frames,
+            )
+
+            for ot in occ_types:
+                occ_w = apply_causal_hysteresis_hold(
+                    occ_outs[ot]["est_audio"][i, :n_s].cpu().numpy(),
+                    occ_outs[ot]["pvad_prob_25hz"][i, :n_f].cpu().numpy(),
+                    open_thresh=open_thresh,
+                    close_thresh=close_thresh,
+                    min_hold_frames=min_hold_frames,
+                )
+                for bk, t_lo, t_hi in buckets:
+                    f_lo = lock_f + int(round(t_lo * 25.0))
+                    f_hi = min(n_f, lock_f + int(round(t_hi * 25.0))) if t_hi < 1e5 else n_f
+                    if f_hi <= f_lo:
+                        continue
+                    bk_frames = np.zeros(n_f, dtype=bool)
+                    bk_frames[f_lo:f_hi] = gt_p[f_lo:f_hi]
+                    if int(np.sum(bk_frames)) < 8:
+                        continue
+                    sm = np.repeat(bk_frames, spf)
+                    mix_sdr = _si_sdr_db(mix_w[sm], tar_w[sm])
+                    u_sdri = _si_sdr_db(base_w[sm], tar_w[sm]) - mix_sdr
+                    o_sdri = _si_sdr_db(occ_w[sm], tar_w[sm]) - mix_sdr
+                    if np.isfinite(u_sdri) and np.isfinite(o_sdri):
+                        records[ot][bk]["unocc_si_sdri"].append(float(u_sdri))
+                        records[ot][bk]["occ_si_sdri"].append(float(o_sdri))
+
+    matrix: dict[str, dict[str, dict[str, float | int | None]]] = {}
+    for ot in occ_types:
+        matrix[ot] = {}
+        for bk, _, _ in buckets:
+            u_list = records[ot][bk]["unocc_si_sdri"]
+            o_list = records[ot][bk]["occ_si_sdri"]
+            if not u_list:
+                matrix[ot][bk] = {
+                    "num_episodes": 0,
+                    "unoccluded_si_sdri_db": None,
+                    "occluded_si_sdri_db": None,
+                    "delta_si_sdri_db": None,
+                    "si_sdri_retention_pct": None,
+                }
+                continue
+            u_mean = float(np.mean(u_list))
+            o_mean = float(np.mean(o_list))
+            # Retention (%) relative to positive baseline SI-SDRi (or 100 * exp(delta/10) power retention when baseline <= 0.25 dB)
+            if u_mean > 0.25:
+                ret_pct = float(np.clip(100.0 * o_mean / u_mean, -100.0, 150.0))
+            else:
+                ret_pct = float(np.clip(100.0 * (10.0 ** ((o_mean - u_mean) / 10.0)), 0.0, 150.0))
+            matrix[ot][bk] = {
+                "num_episodes": len(u_list),
+                "unoccluded_si_sdri_db": round(u_mean, 4),
+                "occluded_si_sdri_db": round(o_mean, 4),
+                "delta_si_sdri_db": round(o_mean - u_mean, 4),
+                "si_sdri_retention_pct": round(ret_pct, 2),
+            }
+    return {"lock_duration_sec": lock_duration_sec, "matrix_3x3": matrix}

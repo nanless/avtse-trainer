@@ -20,7 +20,7 @@ from avtse_trainer.models.erb_bandsplit import (
     PsychoacousticERBBandSplit,
     UnboundedGLUCRMHead,
 )
-from avtse_trainer.models.speaker_memory import CausalPinnedSpeakerMemory
+from avtse_trainer.models.speaker_memory import CausalPinnedSpeakerMemory, apply_training_post_lock_visual_mask
 from avtse_trainer.models.visual_frontend import DualStreamVisualFrontend
 
 
@@ -138,7 +138,7 @@ class CausalAVSubbandStreamNet(nn.Module):
         )
         self.aud_25hz_pool = nn.Linear(self.emb_dim, 96)
         self.multimodal_pvad_head = nn.Sequential(
-            nn.Linear(96 + self.fused_vis_dim + 2, 96),
+            nn.Linear(96 + self.fused_vis_dim + 4, 96),
             nn.GELU(),
             nn.Linear(96, 1),
         )
@@ -146,7 +146,7 @@ class CausalAVSubbandStreamNet(nn.Module):
             96,
             momentum=float(cfg.get("separator.memory_ema_momentum", 0.94)),
             open_pvad=float(cfg.get("separator.memory_open_pvad", 0.65)),
-            min_vis=0.35,
+            min_vis=0.40,
             min_cos=0.30,
         )
         self.mem_to_grid = nn.Linear(96, self.emb_dim)
@@ -187,16 +187,16 @@ class CausalAVSubbandStreamNet(nn.Module):
         ms = self.speaker_memory.init_state(batch_size, dev, dtype, initial_speaker_memory)
         return StreamingState(ana, syn, vc, es, ls, ms)
 
-    def _apply_mask_complex(
-        self, spec_btf: torch.Tensor, crm_ri: torch.Tensor, res_ri: torch.Tensor, pvad_100hz: torch.Tensor
-    ) -> torch.Tensor:
+    def _apply_mask_ri(
+        self, sr_in: torch.Tensor, si_in: torch.Tensor, crm_ri: torch.Tensor, res_ri: torch.Tensor, pvad_100hz: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         p = pvad_100hz.view(crm_ri.shape[0], 1, crm_ri.shape[2], 1)
         crm_g = (crm_ri * (0.15 + 0.85 * p)).float()
         res_g = (res_ri * p).float()
-        sr_in, si_in = spec_btf.real.float(), spec_btf.imag.float()
-        er = sr_in * crm_g[:, 0] - si_in * crm_g[:, 1] + res_g[:, 0]
-        ei = sr_in * crm_g[:, 1] + si_in * crm_g[:, 0] + res_g[:, 1]
-        return torch.complex(er, ei)
+        sr_f, si_f = sr_in.float(), si_in.float()
+        er = sr_f * crm_g[:, 0] - si_f * crm_g[:, 1] + res_g[:, 0]
+        ei = sr_f * crm_g[:, 1] + si_f * crm_g[:, 0] + res_g[:, 1]
+        return er, ei
 
     def forward(
         self,
@@ -211,14 +211,17 @@ class CausalAVSubbandStreamNet(nn.Module):
         mix_wav = mixture_audio[:, :n_samples]
 
         vis_out = self.visual_frontend(target_video, valid_frames_25hz=valid_frames_25hz)
-        vis_25hz = vis_out["visual_feat_25hz"]
+        vis_raw = vis_out["visual_feat_25hz"]
         vis_pvad_prior = vis_out["visual_pvad_logits_25hz"]
-        vis_prior = vis_out["vis_prior_25hz"]
-        vis_100hz = vis_25hz.repeat_interleave(4, dim=1)  # Causal zero-order hold (0 future lookahead!)
+        c_vis = vis_out["vis_prior_25hz"]
+        if self.training:
+            vis_raw, c_vis = apply_training_post_lock_visual_mask(vis_raw, c_vis, mask_prob=0.30)
+        vis_25hz = vis_raw * c_vis.unsqueeze(-1)
+        vis_100hz = vis_25hz.repeat_interleave(4, dim=1)
 
         with torch.amp.autocast(device_type=mix_wav.device.type, enabled=False):
-            spec = self.wola.analyze_batch(mix_wav.float())  # (B, 4*T_f, F)
-            spec_ri = torch.stack([spec.real, spec.imag], dim=1)  # (B, 2, 4*T_f, F)
+            spec_re, spec_im = self.wola.analyze_batch_ri(mix_wav.float())
+            spec_ri = torch.stack([spec_re, spec_im], dim=1)
 
         grid = self.erb_split(spec_ri.to(dtype=vis_25hz.dtype))
         for blk in self.early_blocks:
@@ -226,16 +229,27 @@ class CausalAVSubbandStreamNet(nn.Module):
 
         pooled_25hz = grid.mean(dim=-1).view(B, self.emb_dim, T_f, 4).mean(dim=-1).transpose(1, 2)
         aud_desc_25hz = F.gelu(self.aud_25hz_pool(pooled_25hz))
-        pvad_logits_25hz = self.multimodal_pvad_head(
-            torch.cat([aud_desc_25hz, vis_25hz, vis_pvad_prior.unsqueeze(-1), vis_prior.unsqueeze(-1)], dim=-1)
-        ).squeeze(-1)
-        pvad_prob_25hz = torch.sigmoid(pvad_logits_25hz)
 
-        mem_mod_25hz, updated_memory, _ = self.speaker_memory(
-            aud_desc_25hz, pvad_prob_25hz, vis_prior, initial_memory=initial_speaker_memory
-        )
-        mem_bias_100hz = self.mem_to_grid(mem_mod_25hz).repeat_interleave(4, dim=1).transpose(1, 2).unsqueeze(-1)
-        grid = grid + mem_bias_100hz
+        st_mem = self.speaker_memory.init_state(B, aud_desc_25hz.device, aud_desc_25hz.dtype, initial_speaker_memory)
+        pvad_l_list, pvad_p_list, mem_mods = [], [], []
+        updated_memory = st_mem[0]
+        for t in range(T_f):
+            a_t = aud_desc_25hz[:, t : t + 1]
+            v_t = vis_25hz[:, t : t + 1]
+            vp_t = (vis_pvad_prior[:, t : t + 1] * c_vis[:, t : t + 1]).unsqueeze(-1)
+            cv_t = c_vis[:, t : t + 1].unsqueeze(-1)
+            cos_t, hp_t = self.speaker_memory.query_step_affinity(a_t, st_mem)
+            pl_t = self.multimodal_pvad_head(torch.cat([a_t, v_t, vp_t, cv_t, cos_t.unsqueeze(1), hp_t.unsqueeze(1)], dim=-1)).squeeze(-1)
+            pp_t = torch.sigmoid(pl_t)
+            m_t, updated_memory, st_mem = self.speaker_memory.forward_step(a_t, pp_t, c_vis[:, t : t + 1], st_mem)
+            pvad_l_list.append(pl_t)
+            pvad_p_list.append(pp_t)
+            mem_mods.append(m_t)
+
+        pvad_logits_25hz = torch.cat(pvad_l_list, dim=1)
+        pvad_prob_25hz = torch.cat(pvad_p_list, dim=1)
+        mem_mod_25hz = torch.cat(mem_mods, dim=1)
+        grid = grid + self.mem_to_grid(mem_mod_25hz).repeat_interleave(4, dim=1).transpose(1, 2).unsqueeze(-1)
 
         for blk in self.late_blocks:
             grid, _ = blk(grid, vis_100hz)
@@ -243,14 +257,16 @@ class CausalAVSubbandStreamNet(nn.Module):
         crm_ri, res_ri = self.decoder(grid)
         pvad_100hz = pvad_prob_25hz.repeat_interleave(4, dim=1)
         with torch.amp.autocast(device_type=mix_wav.device.type, enabled=False):
-            est_spec = self._apply_mask_complex(spec, crm_ri, res_ri, pvad_100hz)
-            est_aligned, est_streaming = self.wola.synthesize_batch(est_spec)
+            er, ei = self._apply_mask_ri(spec_re, spec_im, crm_ri, res_ri, pvad_100hz)
+            est_aligned, est_streaming = self.wola.synthesize_batch_ri(er, ei)
 
         return {
             "est_audio": est_aligned,
             "est_audio_streaming": est_streaming,
             "pvad_logits_25hz": pvad_logits_25hz.float(),
             "pvad_prob_25hz": pvad_prob_25hz.float(),
+            "vis_rel_logits_25hz": vis_out["vis_rel_logits_25hz"].float(),
+            "vis_prior_25hz": c_vis.float(),
             "lip_gate_alpha_25hz": vis_out["lip_gate_alpha_25hz"].float(),
             "distill_loss": vis_out["distill_loss"].float(),
             "speaker_memory": updated_memory.detach(),
@@ -262,20 +278,19 @@ class CausalAVSubbandStreamNet(nn.Module):
         video_b1chw: torch.Tensor,
         state: StreamingState,
     ) -> tuple[dict[str, torch.Tensor], StreamingState]:
-        """Process one `40.0 ms` bimodal chunk (`640` audio samples + `1` `112x112` video frame)."""
         B = audio_b640.shape[0]
         assert self.visual_frontend.causal_student is not None
         vis_out, new_vc = self.visual_frontend.causal_student.forward_step(video_b1chw, state.vis_caches)
-        vis_1 = vis_out["visual_feat_25hz"]         # (B, 1, D_vis)
-        vis_pvad_1 = vis_out["visual_pvad_logits_25hz"]
-        vis_prior_1 = vis_out["vis_prior_25hz"]
-        vis_4 = vis_1.repeat_interleave(4, dim=1)   # (B, 4, D_vis)
+        c_vis_1 = vis_out["vis_prior_25hz"]
+        vis_1 = vis_out["visual_feat_25hz"] * c_vis_1.unsqueeze(-1)
+        vis_pvad_1 = vis_out["visual_pvad_logits_25hz"] * c_vis_1
+        vis_4 = vis_1.repeat_interleave(4, dim=1)
 
         with torch.amp.autocast(device_type=audio_b640.device.type, enabled=False):
-            spec_4, new_ana = self.wola.analyze_step(audio_b640.float(), state.ana_cache)
-            spec_ri_4 = torch.stack([spec_4.real, spec_4.imag], dim=1)
+            spec_re_4, spec_im_4, new_ana = self.wola.analyze_step_ri(audio_b640.float(), state.ana_cache)
+            spec_ri_4 = torch.stack([spec_re_4, spec_im_4], dim=1)
 
-        grid = self.erb_split(spec_ri_4.to(dtype=vis_1.dtype))  # (B, C, 4, K)
+        grid = self.erb_split(spec_ri_4.to(dtype=vis_1.dtype))
         new_es: list[tuple[torch.Tensor, torch.Tensor]] = []
         for blk, st in zip(self.early_blocks, state.early_states):
             grid, nst = blk(grid, vis_4, state=st)
@@ -283,12 +298,13 @@ class CausalAVSubbandStreamNet(nn.Module):
 
         pooled_1 = grid.mean(dim=-1).view(B, self.emb_dim, 1, 4).mean(dim=-1).transpose(1, 2)
         aud_1 = F.gelu(self.aud_25hz_pool(pooled_1))
+        cos_1, hp_1 = self.speaker_memory.query_step_affinity(aud_1, state.mem_state)
         pvad_logit_1 = self.multimodal_pvad_head(
-            torch.cat([aud_1, vis_1, vis_pvad_1.unsqueeze(-1), vis_prior_1.unsqueeze(-1)], dim=-1)
+            torch.cat([aud_1, vis_1, vis_pvad_1.unsqueeze(-1), c_vis_1.unsqueeze(-1), cos_1.unsqueeze(1), hp_1.unsqueeze(1)], dim=-1)
         ).squeeze(-1)
         pvad_prob_1 = torch.sigmoid(pvad_logit_1)
 
-        mem_mod_1, proto, new_ms = self.speaker_memory.forward_step(aud_1, pvad_prob_1, vis_prior_1, state.mem_state)
+        mem_mod_1, proto, new_ms = self.speaker_memory.forward_step(aud_1, pvad_prob_1, c_vis_1, state.mem_state)
         grid = grid + self.mem_to_grid(mem_mod_1).repeat_interleave(4, dim=1).transpose(1, 2).unsqueeze(-1)
 
         new_ls: list[tuple[torch.Tensor, torch.Tensor]] = []
@@ -299,8 +315,8 @@ class CausalAVSubbandStreamNet(nn.Module):
         crm_4, res_4 = self.decoder(grid)
         pvad_4 = pvad_prob_1.repeat_interleave(4, dim=1)
         with torch.amp.autocast(device_type=audio_b640.device.type, enabled=False):
-            est_spec_4 = self._apply_mask_complex(spec_4, crm_4, res_4, pvad_4)
-            wav_640, new_syn = self.wola.synthesize_step(est_spec_4, state.syn_cache)
+            er_4, ei_4 = self._apply_mask_ri(spec_re_4, spec_im_4, crm_4, res_4, pvad_4)
+            wav_640, new_syn = self.wola.synthesize_step_ri(er_4, ei_4, state.syn_cache)
 
         new_state = StreamingState(new_ana, new_syn, new_vc, new_es, new_ls, new_ms)
         return (
@@ -308,6 +324,7 @@ class CausalAVSubbandStreamNet(nn.Module):
                 "est_audio_chunk_640": wav_640,
                 "pvad_prob_25hz": pvad_prob_1.float(),
                 "pvad_logits_25hz": pvad_logit_1.float(),
+                "vis_prior_25hz": c_vis_1.float(),
                 "speaker_memory": proto.detach(),
             },
             new_state,

@@ -44,6 +44,7 @@ avtse-train = "avtse_trainer.cli:main_train"
 avtse-eval = "avtse_trainer.cli:main_eval"
 avtse-infer = "avtse_trainer.cli:main_infer"
 avtse-benchmark = "avtse_trainer.cli:main_benchmark"
+avtse-export-onnx = "avtse_trainer.cli:main_export_onnx"
 avtse-trainer-verify = "avtse_trainer.cli:main_verify"
 
 [tool.setuptools.packages.find]

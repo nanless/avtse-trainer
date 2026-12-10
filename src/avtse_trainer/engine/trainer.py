@@ -150,6 +150,7 @@ class AVTSETrainer:
             silent_weight=float(cfg.get("loss.silent_weight", 0.08)),
             silent_soft_floor=float(cfg.get("loss.silent_soft_floor", 3.1622776e-4)),
             pvad_bce_weight=float(cfg.get("loss.pvad_bce_weight", 0.25)),
+            vis_rel_bce_weight=float(cfg.get("loss.vis_rel_bce_weight", 0.20)),
         ).to(device)
         self.distill_weight = float(cfg.get("visual.distill_weight", 0.25))
         self.grad_clip = float(cfg.get("optim.grad_clip_norm", 5.0))
@@ -179,13 +180,14 @@ class AVTSETrainer:
         vid = batch["target_video"].to(self.device, non_blocking=True)
         pvad = batch["target_pvad"].to(self.device, non_blocking=True)
         vf = batch["valid_frames_25hz"].to(self.device, non_blocking=True)
+        osev = batch["occlusion_severity_25hz"].to(self.device, non_blocking=True) if "occlusion_severity_25hz" in batch else None
 
         if accum_idx == 0:
             self.optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
             out = self.model(mix, vid, valid_frames_25hz=vf)
             losses = self.criterion(
-                out["est_audio"], tar, mix, pvad, pred_pvad_logits_25hz=out["pvad_logits_25hz"], valid_frames_25hz=vf
+                out["est_audio"], tar, mix, pvad, pred_pvad_logits_25hz=out["pvad_logits_25hz"], pred_vis_rel_logits_25hz=out.get("vis_rel_logits_25hz"), occlusion_severity_25hz=osev, valid_frames_25hz=vf
             )
             total_loss = losses["loss"] + self.distill_weight * out["distill_loss"]
             scaled_loss = total_loss / float(max(1, accum_divisor))
@@ -240,11 +242,16 @@ class AVTSETrainer:
             vid = batch["target_video"].to(self.device, non_blocking=True)
             pvad = batch["target_pvad"].to(self.device, non_blocking=True)
             vf = batch["valid_frames_25hz"].to(self.device, non_blocking=True)
+            osev = (
+                batch["occlusion_severity_25hz"].to(self.device, non_blocking=True)
+                if "occlusion_severity_25hz" in batch
+                else None
+            )
 
             with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.use_amp):
                 out = eval_model(mix, vid, valid_frames_25hz=vf)
                 losses = self.criterion(
-                    out["est_audio"], tar, mix, pvad, pred_pvad_logits_25hz=out["pvad_logits_25hz"], valid_frames_25hz=vf
+                    out["est_audio"], tar, mix, pvad, pred_pvad_logits_25hz=out["pvad_logits_25hz"], pred_vis_rel_logits_25hz=out.get("vis_rel_logits_25hz"), occlusion_severity_25hz=osev, valid_frames_25hz=vf
                 )
             agg["val_loss"].append(float(losses["loss"].item()))
 
@@ -345,7 +352,7 @@ class AVTSETrainer:
                 with (self.out_dir / "metrics.jsonl").open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
                 self.save_checkpoint("latest.pt", epoch, last_val)
-                if last_val["composite_score"] >= self.best_composite_score:
+                if last_val["composite_score"] > self.best_composite_score:
                     self.best_composite_score = last_val["composite_score"]
                     self.save_checkpoint("best.pt", epoch, last_val)
                 print(json.dumps(rec, ensure_ascii=False), flush=True)
