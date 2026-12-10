@@ -1,0 +1,60 @@
+# Production Offline SOTA Configuration (`Large` Edition: AVRoGridNetLarge) on dev_a800_2gpus
+
+experiment:
+  name: "av_rogridnet_large_a800"
+  seed: 2026
+  output_dir: "/root/group-shared/voiceprint/exp/avtse_trainer/av_rogridnet_large_a800"
+
+model:
+  arch: "av_rogridnet_large"
+
+data:
+  train_curated_dirs:
+    - "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v1/avspeech_train"
+  val_curated_dirs:
+    - "/root/group-shared/voiceprint/data/multimodal/multimodal/audio-visual/derived/avtse_curated_v1/avspeech_test"
+  admit_tiers: ["TIER_GOLD", "TIER_SILVER"]
+  train_episode_min_s: 8.0
+  train_episode_max_s: 12.0
+  val_episode_s: 10.0
+  train_epoch_length: 240
+  val_epoch_length: 48
+  batch_size: 4
+  num_workers: 4
+
+visual:
+  mode: "dual_avhubert_face"
+  avhubert_ckpt_path: "/root/code/github_repos/MMS-LLaMA-fork/pretrained_models/avhubert/large_vox_iter5.pt"
+  avhubert_output_layer: 24
+  use_superb_layer_sum: true
+  freeze_avhubert: true
+  use_lora: true
+  lora_rank: 8
+  lora_alpha: 16.0
+  face_dim: 256
+  fused_dim: 384
+  distill_weight: 0.0
+
+separator:
+  n_fft: 512
+  hop_length: 160
+  win_length: 400
+  n_erb_bands: 48
+  emb_dim: 96
+  num_blocks: 6
+  lstm_hidden: 192
+  attn_heads: 4
+  dropout: 0.08
+  memory_open_pvad: 0.65
+
+optim:
+  epochs: 15
+  lr_separator: 1.2e-3
+  lr_visual_face: 1.2e-3
+  lr_avhubert_ft: 2.5e-4
+  weight_decay: 1.0e-2
+  warmup_steps: 60
+  grad_clip_norm: 5.0
+  amp_dtype: "bfloat16"
+  ema_decay: 0.995
+  grad_accum_steps: 1

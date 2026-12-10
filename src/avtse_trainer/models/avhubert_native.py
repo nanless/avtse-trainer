@@ -481,3 +481,50 @@ class NativeAVHuBERTVisualEncoder(nn.Module):
         if self.post_extract_proj is not None:
             x = self.post_extract_proj(x)
         return self.encoder(x, padding_mask=padding_mask_25hz, output_layer=self.output_layer)
+
+    def forward_all_layers(
+        self,
+        lip_88_gray_5d: torch.Tensor,
+        *,
+        padding_mask_25hz: torch.Tensor | None = None,
+        max_layer: int | None = None,
+    ) -> list[torch.Tensor]:
+        """Return all intermediate Transformer states `[h_1, ..., h_L]` for SUPERB layer pooling."""
+        feat_video = self.feature_extractor_video(lip_88_gray_5d)
+        fused = torch.cat([torch.zeros_like(feat_video), feat_video], dim=1) if self.fuse_mode == "concat" else feat_video
+        x = self.layer_norm(fused.transpose(1, 2))
+        if self.post_extract_proj is not None:
+            x = self.post_extract_proj(x)
+        if padding_mask_25hz is not None and torch.any(padding_mask_25hz):
+            x = x.masked_fill(padding_mask_25hz.unsqueeze(-1), 0.0)
+        x = x + self.encoder.pos_conv[0](x.transpose(1, 2)).transpose(1, 2)
+        if not self.encoder.layer_norm_first:
+            x = self.encoder.layer_norm(x)
+        stop = len(self.encoder.layers) if max_layer is None else min(len(self.encoder.layers), max(1, int(max_layer)))
+        states: list[torch.Tensor] = []
+        for idx in range(stop):
+            x = self.encoder.layers[idx](x, padding_mask=padding_mask_25hz)
+            states.append(self.encoder.layer_norm(x) if (self.encoder.layer_norm_first and idx == len(self.encoder.layers) - 1) else x)
+        return states
+
+
+class AVHuBERTSUPERBLayerPool(nn.Module):
+    """SUPERB-style Per-Layer Non-Affine LayerNorm + Softmax-Simplex Weighted Sum across `L` layers."""
+
+    def __init__(self, num_layers: int, embed_dim: int, peak_ratio: float = 0.65) -> None:
+        super().__init__()
+        self.num_layers = int(num_layers)
+        self.embed_dim = int(embed_dim)
+        # Mild Gaussian prior centered around middle-upper viseme/phonetic layers (e.g. L14-18 of 24)
+        idx = torch.linspace(0.0, 1.0, steps=self.num_layers)
+        init_logits = -1.5 * (idx - float(peak_ratio)).pow(2)
+        self.layer_logits = nn.Parameter(init_logits)
+
+    def forward(self, layer_states: list[torch.Tensor]) -> torch.Tensor:
+        n = min(len(layer_states), self.num_layers)
+        weights = torch.softmax(self.layer_logits[:n], dim=0)
+        acc = torch.zeros_like(layer_states[0])
+        for i in range(n):
+            normed = F.layer_norm(layer_states[i], (self.embed_dim,))
+            acc = acc + weights[i] * normed
+        return acc

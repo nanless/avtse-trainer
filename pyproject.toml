@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "avtse-trainer"
-version = "1.0.0"
-description = "Long-Form Silence-Suppressing Audio-Visual Target Speaker Extraction (AV-TSE) Training & Inference Framework with Zero-Fairseq Native AV-HuBERT + 112x112 Full-Face Dual-Stream Fusion, Anchored Speaker Memory TF-GridNet, and Overlap-Add Hysteresis Inference"
+version = "2.0.0"
+description = "Dual-Edition Audio-Visual Target Speaker Extraction Framework: Offline Large SOTA (AVRoGridNetLarge with Zero-Fairseq AV-HuBERT SUPERB+LoRA & 48-Band ERB RoPE-Locoformer) and Low-Latency Strictly Causal Streaming SOTA (CausalAVSubbandStreamNet with 10ms WOLA, 50ms Bimodal Latency & AV-HuBERT Distillation)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "Apache-2.0"}
@@ -16,8 +16,9 @@ keywords = [
   "audio-visual-target-speaker-extraction",
   "speech-separation",
   "av-hubert",
-  "full-face-lip-fusion",
-  "tf-gridnet",
+  "rope-locoformer",
+  "causal-streaming",
+  "erb-bandsplit",
   "silence-suppression",
   "cross-modal-distillation"
 ]
@@ -42,6 +43,7 @@ dev = [
 avtse-train = "avtse_trainer.cli:main_train"
 avtse-eval = "avtse_trainer.cli:main_eval"
 avtse-infer = "avtse_trainer.cli:main_infer"
+avtse-benchmark = "avtse_trainer.cli:main_benchmark"
 avtse-trainer-verify = "avtse_trainer.cli:main_verify"
 
 [tool.setuptools.packages.find]
@@ -52,7 +54,7 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
-line-length = 108
+line-length = 120
 target-version = "py310"
 
 [tool.ruff.lint]
